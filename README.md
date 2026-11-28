@@ -20,7 +20,7 @@ Copy-pasting a generic `.antigravityignore` template breaks in both directions:
 2. **Breaks active workflows:** Over-aggressive templates blanket-ignore `*.png`, `*.svg`, `*.json`, `*.md`, or `bin/`, silently blinding AI agents to UI screenshots, `package.json`, manifests, handoff docs, and CLI scripts.
 3. **Confuses noise filtering with security:** `.antigravityignore` is a **soft context filter**, not a security wall. Secrets also need Git hygiene (`.gitignore`) and hard tool blocks (`permissions.deny`).
 
-`agy-ignore` enforces an **audit-first workflow**: measure actual file counts, sizes, sensitive paths, and multi-repo `.gitignore` leaks first, then generate or incrementally merge a tailored configuration.
+`agy-ignore` enforces an **audit-first workflow**: measure actual file counts, sizes, sensitive paths, and multi-repo `.gitignore` leaks first, then generate or incrementally merge a tailored configuration. Filtering out large logs, lockfiles, and build artifacts not only trims main-session context, but also lowers the chance of oversized Antigravity background safety-review trajectories (see upstream #1660 / #1886).
 
 ---
 

@@ -525,10 +525,10 @@ test('skills/agy-ignore/ meets slimming budgets (4-file layout, concise SKILL.md
   assert.ok(guardrails.bytes <= 2700, `guardrails.md should be <= 2700 bytes, got ${guardrails.bytes}`);
 
   // 3. Script slimming budgets (readable, non-minified ESM)
-  // Note: v1.2.0 adds isolated --verify, preventive .gitignore hardening, AI weights & runtime state detection.
+  // Note: v1.2.x adds isolated --verify, preventive .gitignore hardening, AI weights, runtime state & nested worktree detection.
   const auditScript = measure('scripts/audit_workspace.mjs');
-  assert.ok(auditScript.lines <= 760, `audit_workspace.mjs should be <= 760 lines, got ${auditScript.lines}`);
-  assert.ok(auditScript.bytes <= 38912, `audit_workspace.mjs should be <= 38912 bytes, got ${auditScript.bytes}`);
+  assert.ok(auditScript.lines <= 785, `audit_workspace.mjs should be <= 785 lines, got ${auditScript.lines}`);
+  assert.ok(auditScript.bytes <= 40960, `audit_workspace.mjs should be <= 40960 bytes, got ${auditScript.bytes}`);
 
   const syncScript = measure('scripts/sync_ignores.mjs');
   assert.ok(syncScript.lines <= 155, `sync_ignores.mjs should be <= 155 lines, got ${syncScript.lines}`);
@@ -990,5 +990,125 @@ test('v1.2.1 detects .remotion/ & pretrained_models/*_weights* and auto-triages 
     assert.match(fs.readFileSync(path.join(REPO_ROOT, 'skills', 'agy-ignore', 'SKILL.md'), 'utf8'), /禁区助手/);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.3 detects nested git worktrees cleanly while protecting audited root worktrees and submodules', () => {
+  const tmp = makeTempDir('agy-ignore-worktrees-');
+  try {
+    // (a) Real nested git worktrees inside a main repo
+    const mainRepo = path.join(tmp, 'main-repo');
+    fs.mkdirSync(mainRepo, { recursive: true });
+    runGit(mainRepo, ['init']);
+    writeFileDeep(mainRepo, 'src/index.js', 'export const main = true;\n');
+    writeFileDeep(mainRepo, 'package.json', '{"name":"main-repo","version":"1.0.0"}\n');
+    writeFileDeep(mainRepo, 'package-lock.json', '{"lockfileVersion":3,"packages":{}}\n');
+    writeFileDeep(mainRepo, '.gitignore', 'node_modules/\n');
+    writeFileDeep(mainRepo, '.env.example', 'API_KEY=\n');
+    writeFileDeep(mainRepo, 'worktrees-docs/README.md', '# Worktree notes\n');
+    writeFileDeep(mainRepo, 'fake-worktree/code.js', 'export const fake = true;\n');
+    runGit(mainRepo, ['add', '.']);
+    runGit(mainRepo, ['commit', '-m', 'init']);
+
+    // Synthetic git submodule (.git file pointing into modules/) must NOT be treated as git_worktree
+    writeFileDeep(mainRepo, 'submod/.git', 'gitdir: ../.git/modules/submod\n');
+    writeFileDeep(mainRepo, 'submod/lib.js', 'export const sub = 1;\n');
+
+    // 3 real linked worktrees at depths 1, 2, 3
+    runGit(mainRepo, ['worktree', 'add', '-b', 'feat-wt', 'feat-worktree']);
+    runGit(mainRepo, ['worktree', 'add', '-b', 'agent-1', '.worktrees/agent-1']);
+    runGit(mainRepo, ['worktree', 'add', '-b', 'task-2', '.claude/worktrees/task-2']);
+
+    const report = auditWorkspace(mainRepo, { top: 20, maxDepth: 6 });
+    const wtPaths = ['feat-worktree', '.worktrees/agent-1', '.claude/worktrees/task-2'];
+    assert.deepEqual(
+      report.nestedWorktrees.map((w) => w.path).sort(),
+      ['.claude/worktrees/task-2', '.worktrees/agent-1', 'feat-worktree']
+    );
+
+    const allTop = [...report.topBySize, ...report.topByFileCount];
+    for (const p of ['feat-worktree', '.worktrees/agent-1']) {
+      const hit = allTop.find((d) => d.path === p);
+      assert.ok(hit, `${p} should appear in topBySize/topByFileCount`);
+      assert.equal(hit.category, 'git_worktree');
+      assert.equal(hit.borderline, true);
+    }
+
+    for (const nonWt of ['worktrees-docs', 'fake-worktree', 'submod']) {
+      const hit = allTop.find((d) => d.path === nonWt);
+      assert.notEqual(hit?.category, 'git_worktree', `${nonWt} must not be classified as git_worktree`);
+      assert.ok(!report.nestedWorktrees.some((w) => w.path === nonWt));
+    }
+
+    assert.ok(report.gitRepos.some((r) => r.repo === '.'));
+    for (const p of wtPaths) {
+      assert.ok(!report.gitRepos.some((r) => r.repo === p), `${p} must not appear in gitRepos`);
+      assert.ok(!report.overview.skippedDeepGitRepos.includes(p), `${p} must not appear in skippedDeepGitRepos`);
+      assert.ok(!report.overview.existingIgnoreFiles.some((f) => f.path.startsWith(`${p}/`)), `${p} must not pollute existingIgnoreFiles`);
+      assert.ok(!report.lockfiles.some((l) => l.path.startsWith(`${p}/`)), `${p} must not pollute lockfiles`);
+    }
+
+    const draft = report.recommendations.antigravityIgnoreDraft;
+    const activeLines = draft.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    for (const toggle of ['# /feat-worktree/', '# .worktrees/agent-1/', '# .claude/worktrees/task-2/']) {
+      assert.ok(draft.includes(toggle), `draft should include toggle ${toggle}`);
+    }
+    for (const p of wtPaths) {
+      assert.ok(!activeLines.includes(`${p}/`) && !activeLines.includes(`/${p}/`), `${p} must not be active`);
+    }
+    assert.ok(!activeLines.some((l) => l === 'worktrees/' || l.includes('*worktree*')));
+
+    const md = renderMarkdown(report);
+    assert.match(md, /Nested Git Worktrees \(3\)/);
+    assert.match(md, /git worktree list/);
+
+    writeFileDeep(mainRepo, '.antigravityignore', draft);
+    const vDraft = verifyIgnoreFile(mainRepo);
+    assert.equal(vDraft.ok, true);
+    assert.deepEqual(vDraft.trackedNonLockIgnored, []);
+
+    const toggledDraft = draft.replace('# .worktrees/agent-1/', '.worktrees/agent-1/');
+    writeFileDeep(mainRepo, '.antigravityignore', toggledDraft);
+    const vToggled = verifyIgnoreFile(mainRepo);
+    assert.equal(vToggled.ok, true);
+    assert.ok(vToggled.ignoredFiles > vDraft.ignoredFiles, 'uncommenting worktree toggle should increase ignoredFiles');
+    assert.deepEqual(vToggled.trackedNonLockIgnored, []);
+
+    // (b) Audited <workspace_dir> itself is a linked worktree
+    const baseMain = path.join(tmp, 'base-main');
+    fs.mkdirSync(baseMain, { recursive: true });
+    runGit(baseMain, ['init']);
+    writeFileDeep(baseMain, 'src/app.js', 'export const app = 1;\n');
+    writeFileDeep(baseMain, '.env.example', 'KEY=\n');
+    runGit(baseMain, ['add', 'src/app.js', '.env.example']);
+    runGit(baseMain, ['commit', '-m', 'init']);
+
+    const wtRoot = path.join(tmp, 'wt-root');
+    runGit(baseMain, ['worktree', 'add', '-b', 'wt-root-branch', wtRoot]);
+    writeFileDeep(wtRoot, '.env', 'SECRET=1\n');
+
+    const wtStandalone = auditWorkspace(wtRoot, { top: 20, maxDepth: 6 });
+    assert.deepEqual(wtStandalone.nestedWorktrees, []);
+    assert.ok(wtStandalone.gitRepos.some((r) => r.repo === '.'));
+    assert.ok(wtStandalone.gitLeaks.some((l) => l.repo === '.' && l.path === '.env'));
+    const wtSrc = wtStandalone.topBySize.find((d) => d.path === 'src');
+    assert.ok(wtSrc && wtSrc.category === null, 'src/ in root worktree must not be noise');
+    assert.ok(!wtStandalone.recommendations.antigravityIgnoreDraft.includes('worktree'));
+
+    runGit(wtRoot, ['worktree', 'add', '-b', 'inner-wt-branch', '.worktrees/inner-wt']);
+    const wtWithInner = auditWorkspace(wtRoot, { top: 20, maxDepth: 6 });
+    assert.ok(wtWithInner.gitRepos.some((r) => r.repo === '.'));
+    assert.ok(wtWithInner.gitLeaks.some((l) => l.repo === '.' && l.path === '.env'));
+    assert.equal(wtWithInner.topBySize.find((d) => d.path === 'src')?.category, null);
+    assert.deepEqual(wtWithInner.nestedWorktrees.map((w) => w.path), ['.worktrees/inner-wt']);
+    assert.ok(wtWithInner.recommendations.antigravityIgnoreDraft.includes('# .worktrees/inner-wt/'));
+
+    // (c) Direct classifyDirectory unit assertions
+    const wtHit = classifyDirectory('agent-1', { hasGit: true, hasProjectMarker: true, isGitWorktree: true });
+    assert.equal(wtHit?.category, 'git_worktree');
+    assert.equal(wtHit?.borderline, true);
+    assert.equal(classifyDirectory('agent-1', { hasGit: true, hasProjectMarker: true, isGitWorktree: false }), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

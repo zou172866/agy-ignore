@@ -19,9 +19,9 @@ const EMPTY = new Set();
 export const NOISE_CATEGORIES = Object.freeze([
   'browser_profile', 'dependencies', 'build_cache',
   'archives_releases', 'corpus_or_intermediate', 'lockfiles',
-  'model_media_assets',
+  'model_media_assets', 'git_worktree',
 ]);
-const [BROWSER, DEPS, CACHE, ARCH, CORPUS, , ASSETS] = NOISE_CATEGORIES;
+const [BROWSER, DEPS, CACHE, ARCH, CORPUS, , ASSETS, WORKTREE] = NOISE_CATEGORIES;
 const SECRETS = 'secrets_dir', CFG = 'local_config', KEY = 'private_key_or_cert';
 
 const JS_LOCKS = 'package-lock.json pnpm-lock.yaml yarn.lock';
@@ -142,6 +142,16 @@ function isMlConfig(abs, sz) {
     return false;
   } catch { return false; }
 }
+function isGitWorktreeDir(absDir) {
+  try {
+    const st = fs.lstatSync(path.join(absDir, '.git'));
+    if (!st.isFile() || st.size <= 0 || st.size > 4096) return false;
+    const m = fs.readFileSync(path.join(absDir, '.git'), 'utf8').trim().match(/^gitdir:\s*(.+)$/i);
+    if (!m) return false;
+    const target = m[1].trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    return /(?:^|\/)worktrees\/[^/]+$/i.test(target) && !/(?:^|\/)modules\//i.test(target);
+  } catch { return false; }
+}
 
 export function isSensitiveFile(fileName, sibs = EMPTY) {
   const l = low(fileName);
@@ -162,7 +172,7 @@ export function isSensitiveFile(fileName, sibs = EMPTY) {
 export function classifyDirectory(name, {
   files = 0, bytes = 0, codeFiles: cf = 0, docDataFiles: df = 0, archiveFiles: af = 0,
   mediaFiles: mf = 0, weightFiles: wf = 0, dbFiles: dbf = 0,
-  hasGit, hasProjectMarker, directChildNamesLower: kids = EMPTY, siblingNamesLower: sibs = EMPTY,
+  hasGit, hasProjectMarker, isGitWorktree, directChildNamesLower: kids = EMPTY, siblingNamesLower: sibs = EMPTY,
 } = {}) {
   const l = low(name), n = files || 1;
   if (BROWSER_RE.test(name) || hasBrowserFp(kids)) return hit(BROWSER, 'Browser profile', false, true);
@@ -170,6 +180,7 @@ export function classifyDirectory(name, {
   if (DEP_DIRS.has(l) || isPyVenv(l, kids)) return hit(DEPS, 'Deps');
   if (l === 'vendor' && (hasAny(sibs, 'go.mod composer.json gemfile') || files >= 50)) return hit(DEPS, 'Vendor');
   if (l === 'target' && hasAny(sibs, 'cargo.toml pom.xml')) return hit(DEPS, 'Target');
+  if (isGitWorktree) return hit(WORKTREE, 'Git worktree copy (check git worktree list)', true);
   if (hasGit || hasProjectMarker) return null;
   if (CACHE_DIRS.has(l)) return hit(CACHE, 'Cache');
   if ((l === 'obj' || l === 'bin') && ([...sibs].some((x) => DOTNET_RE.test(x)) || (l === 'bin' && sibs.has('obj')))) {
@@ -257,7 +268,7 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
     const acc = {
       files: 0, bytes: 0, codeFiles: 0, docDataFiles: 0, archiveFiles: 0,
       mediaFiles: 0, weightFiles: 0, dbFiles: 0,
-      hasGit: false, hasProjectMarker: false, directChildNamesLower: EMPTY,
+      hasGit: false, hasProjectMarker: false, isGitWorktree: false, directChildNamesLower: EMPTY,
     };
     let entries;
     try { entries = fs.readdirSync(absDir); } catch (e) { permErr(relDir, e.code); return acc; }
@@ -265,9 +276,10 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
     const kids = new Set(entries.map(low));
     acc.directChildNamesLower = kids;
     acc.hasGit = entries.includes('.git');
+    acc.isGitWorktree = depth > 0 && acc.hasGit && isGitWorktreeDir(absDir);
     acc.hasProjectMarker = [...kids].some((l) => MARKERS.has(l) || DOTNET_RE.test(l));
     const base = relDir ? path.posix.basename(relDir) : '', lb = low(base);
-    const opaque = inOpaque || DEP_DIRS.has(lb) || BROWSER_RE.test(base) || hasBrowserFp(kids) || isPyVenv(lb, kids);
+    const opaque = inOpaque || acc.isGitWorktree || DEP_DIRS.has(lb) || BROWSER_RE.test(base) || hasBrowserFp(kids) || isPyVenv(lb, kids);
     if (acc.hasGit && !opaque) (depth <= 2 ? repos : deepRepos).add(relDir || '.');
 
     for (const name of entries) {
@@ -514,7 +526,7 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
   const mRules = new Set(['*.tar.gz', ...W(`${ARCH_BASE} ${MEDIA_BASE}`).map((x) => `*.${x}`), ...extraMedia]);
   const bSet = new Set(dedupeTop(borderlineDirs.map((b) => b.path)));
   const toggles = [...new Set([
-    ...[...bSet].map((p) => `# ${escPat(p)}/`),
+    ...[...bSet].map((p) => `# ${dirs.get(p)?.category === WORKTREE ? anchor(p) : escPat(p)}/`),
     ...bigData.filter((p) => !isNested(p, activeSet) && !isNested(p, bSet)).map((p) => `# ${escPat(p)}`),
   ])];
   const hasRoot = ignores.some((f) => f.scope === 'root' && low(f.name) === low(ig));
@@ -528,6 +540,9 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
     '', '# 5. Optional toggles', ...(toggles.length ? toggles : ['# (None)']), '',
   ].join('\n');
 
+  const nestedWorktrees = allDirs.filter((d) => d.category === WORKTREE).sort(bySize)
+    .map(({ path: p, depth, files, bytes, sizeMB }) => ({ path: p, depth, files, bytes, sizeMB }));
+
   return {
     overview: {
       root, totalFiles: total.files, totalBytes: total.bytes, totalMB: formatMB(total.bytes),
@@ -536,7 +551,7 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
       existingIgnoreFiles: ignores.sort((a, b) => cmp(a.path, b.path)),
       primaryIgnoreFile: ig,
     },
-    topBySize, topByFileCount,
+    topBySize, topByFileCount, nestedWorktrees,
     lockfiles: locks.sort(bySize), archiveFiles: archives.sort(bySize).slice(0, 30),
     sensitiveItems: sens, gitRepos,
     gitLeaks: gitLeaks.sort((a, b) => (b.severity === 'high') - (a.severity === 'high') || b.isTracked - a.isTracked || cmp(a.workspacePath, b.workspacePath)),
@@ -667,7 +682,7 @@ function tbl(spec, rows) {
 }
 const fence = (lang, body) => [`\`\`\`${lang}`, ...body, '```'];
 
-export function renderMarkdown({ overview: o, topBySize, topByFileCount, sensitiveItems, gitRepos, gitLeaks, savings: sv, recommendations: rec }) {
+export function renderMarkdown({ overview: o, topBySize, topByFileCount, nestedWorktrees = [], sensitiveItems, gitRepos, gitLeaks, savings: sv, recommendations: rec }) {
   const f = (v) => v.toLocaleString('en-US'), mb = (v) => v.toFixed(2), c = mdCode;
   const cat = (d) => c(d.category ? `${d.category}${d.borderline ? ' (borderline)' : ''}` : '—');
   const pc = (x) => c(x.isDir ? `${x.path}/` : x.path);
@@ -702,10 +717,14 @@ export function renderMarkdown({ overview: o, topBySize, topByFileCount, sensiti
     ] : []),
   ];
 
+  const wtList = nestedWorktrees.slice(0, 10).map((w) => `${c(`${w.path}/`)} (${f(w.files)} files, ${mb(w.sizeMB)} MB)`).join(', ');
+  const wtMore = nestedWorktrees.length > 10 ? ` (+${nestedWorktrees.length - 10} more)` : '';
+
   const sections = [
     ['1. Workspace Overview', [
       `- **Root:** ${c(o.root)} | **Files:** ${f(o.totalFiles)} (${mb(o.totalMB)} MB, ${f(o.totalDirs)} dirs) | **Stacks:** ${o.detectedStacks.join(', ') || 'None'}`,
       `- **Safety:** depth=${o.maxDepth}, symlinks=${o.skippedSymlinks}, permErrs=${o.permissionErrors}, truncated=${o.truncatedDirs}`,
+      ...(nestedWorktrees.length ? [`- **Nested Git Worktrees (${nestedWorktrees.length}):** ${wtList}${wtMore} — Run \`git worktree list\` & merge before ignoring (\`# 5. Optional toggles\`) or removing (\`git worktree remove\`).`] : []),
       ...(o.existingIgnoreFiles.length ? ['', ...tbl('Ignore|Scope|Rules:', o.existingIgnoreFiles.map((x) => [c(x.path), x.scope, x.activeRules]))] : ['- **Ignores:** None']),
     ]],
     ['2. Top by Size', tbl('Dir|D:|MB:|Files:|Cat|Note', topBySize.map((d) => [c(`${d.path}/`), d.depth, mb(d.sizeMB), f(d.files), cat(d), mdCell(d.reason || '—')]))],

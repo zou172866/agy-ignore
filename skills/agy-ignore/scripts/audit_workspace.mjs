@@ -22,7 +22,7 @@ export const NOISE_CATEGORIES = Object.freeze([
   'model_media_assets', 'git_worktree',
 ]);
 const [BROWSER, DEPS, CACHE, ARCH, CORPUS, , ASSETS, WORKTREE] = NOISE_CATEGORIES;
-const SECRETS = 'secrets_dir', CFG = 'local_config', KEY = 'private_key_or_cert';
+const SECRETS = 'secrets_dir', CFG = 'local_config', KEY = 'private_key_or_cert', DUMP = 'crash_dump', SLOG = 'sensitive_log';
 
 const JS_LOCKS = 'package-lock.json pnpm-lock.yaml yarn.lock';
 const ARCH_BASE = 'zip tar tgz 7z rar';
@@ -33,7 +33,7 @@ const PY_M = 'pyproject.toml requirements.txt setup.py';
 const JAVA_M = 'pom.xml build.gradle build.gradle.kts';
 
 const DEF_IG = '.antigravityignore';
-const IGNORE_FILES = S(`.gitignore ${DEF_IG} .dshignore .geminiignore .aiexclude .cursorignore .dockerignore`);
+const IGNORE_FILES = S(`.gitignore ${DEF_IG} .dshignore .geminiignore .aiexclude .cursorignore .claudeignore .dockerignore`);
 const LOCKFILES = S(`${JS_LOCKS} bun.lockb bun.lock cargo.lock uv.lock poetry.lock pipfile.lock composer.lock gemfile.lock flake.lock`);
 const ARCHIVE_EXTS = E(`${ARCH_BASE} bz2 xz gz dmg iso whl`);
 const MEDIA_EXTS = E(`${MEDIA_BASE} webm flac ogg`);
@@ -42,8 +42,11 @@ const DB_EXTS = E(`${DB_BASE} ${SQLITE_EXTS}`);
 const CODE_EXTS = E('js mjs cjs ts tsx jsx py rs go java kt cs fs c cc cpp h hpp rb php swift sh ps1 bat cmd vue svelte');
 const DOC_EXTS = E('md txt json jsonl csv tsv xml yaml yml srt vtt parquet');
 const KEY_EXTS = E('pem key p12 pfx jks keystore kdbx dpapi');
+const DUMP_EXTS = E('dmp mdmp hprof heapsnapshot');
 const KEY_NAMES = S('id_rsa id_ed25519 id_ecdsa id_dsa');
 const SECRET_JSONS = S('credentials.json secrets.json settings.local.json');
+const CRED_JSONS = S('auth.json oauth_credentials.json');
+const NETRC_NAMES = S('.netrc netrc _netrc');
 const DEP_DIRS = S('node_modules .venv venv .tox .pnpm-store .yarn bower_components pods .gradle');
 const CACHE_DIRS = S('dist build out .next .nuxt .svelte-kit .turbo .cache .parcel-cache .vite .remotion coverage __pycache__ .pytest_cache .mypy_cache .ruff_cache .eslintcache storybook-static playwright-report test-results .vs');
 const MARKERS = S(`package.json ${PY_M} cargo.toml go.mod ${JAVA_M}`);
@@ -153,6 +156,48 @@ function isGitWorktreeDir(absDir) {
   } catch { return false; }
 }
 
+const PLACEHOLDER_RE = /^$|^(?:your[-_].*|(?:changeme|replace[-_]?me|todo|example|placeholder)(?:[-_\s].*)?|xxx+|\*+|<[^>]+>|\[?redacted\]?|\$\{[^}]+\}|%[A-Z0-9_]+%)$/i;
+const COOKIE_TXT_RE = /^cookie.*\.txt$/i;
+const NPMRC_SEC_RE = /^\s*(?!#|;)[^=\r\n]*(?:_authToken|_auth|_password|password|token|secret)\s*=\s*(.+?)\s*$/i;
+const NETRC_SEC_RE = /\b(?:password|token|secret)\s+(\S+)/i;
+const COOKIE_ROW_RE = /^[^\s#]+\t(?:TRUE|FALSE)\t\/\S*\t(?:TRUE|FALSE)\t\d+\t\S+\t\S+/;
+const COOKIE_KV_RE = /(?:cookie|session|token|secret|auth|sid)\s*[:=]\s*(['"]?)([^\s;'"]+)\1/i;
+const LOG_SEC_RE = /(?:authorization\s*:\s*bearer\s+(?!\*+|x{3,}|<[^>]+>|\[?redacted\]?)\S{6,}|(?:^|[\r\n\s])cookie\s*:\s*(?!\[?redacted\]?)[^=\r\n;]+=(?!\*+|x{3,}|\[?redacted\]?)\S{3,}|\b(?:api[-_]?key|access[-_]?token)\s*=\s*['"]?(?!\*+|x{3,}|<[^>]+>|\[?redacted\]?|your[-_])[A-Za-z0-9._-]{6,})/i;
+const LOG_DIR_RE = /(?:^|\/)logs(?:\/|$)/i;
+
+function readHead(abs, max = 16384) {
+  let fd;
+  try {
+    fd = fs.openSync(abs, 'r');
+    const buf = Buffer.allocUnsafe(max);
+    return buf.toString('utf8', 0, fs.readSync(fd, buf, 0, max, 0));
+  } catch { return ''; }
+  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+const isRealVal = (s) => { const t = String(s ?? '').trim().replace(/^['"]|['"]$/g, '').trim(); return !!t && !PLACEHOLDER_RE.test(t); };
+const hasLeafVal = (v, d = 0) => d <= 5 && v != null && (typeof v === 'string' ? isRealVal(v) : typeof v === 'object' && (Array.isArray(v) ? v : Object.values(v)).some((x) => hasLeafVal(x, d + 1)));
+const hasRealSecret = (v, d = 0) => !!v && typeof v === 'object' && d <= 5 && (Array.isArray(v)
+  ? v.some((x) => hasRealSecret(x, d + 1))
+  : Object.entries(v).some(([k, x]) => (SEC_K_RE.test(k) && !NLP_K_RE.test(k) && hasLeafVal(x, d + 1)) || hasRealSecret(x, d + 1)));
+const credHit = (reason) => ({ category: CFG, reason });
+function inspectCredFile(l, abs, sz) {
+  if (!abs || sz <= 0) return null;
+  if (CRED_JSONS.has(l)) {
+    if (sz > 262144) return null;
+    try { return hasRealSecret(JSON.parse(fs.readFileSync(abs, 'utf8'))) ? credHit('CLI credential') : null; }
+    catch { return LOG_SEC_RE.test(readHead(abs)) ? credHit('CLI credential') : null; }
+  }
+  const hasMatch = (re, idx = 1, skipHash = true) => readHead(abs, 65536).split(/\r?\n/)
+    .some((ln) => (!skipHash || !/^\s*#/.test(ln)) && ((m) => m && isRealVal(m[idx]))(ln.match(re)));
+  if (l === '.npmrc') return hasMatch(NPMRC_SEC_RE, 1, false) ? credHit('CLI credential') : null;
+  if (NETRC_NAMES.has(l)) return hasMatch(NETRC_SEC_RE) ? credHit('CLI credential') : null;
+  if (COOKIE_TXT_RE.test(l) && !/example|sample|template/i.test(l)) {
+    const ls = readHead(abs, 65536).split(/\r?\n/).filter((ln) => ln.trim() && !/^\s*#/.test(ln));
+    return ls.some((ln) => COOKIE_ROW_RE.test(ln) || ((m) => m && isRealVal(m[2]))(ln.match(COOKIE_KV_RE))) ? credHit('Cookie file') : null;
+  }
+  return null;
+}
+
 export function isSensitiveFile(fileName, sibs = EMPTY) {
   const l = low(fileName);
   const tag = (category, reason) => ({ category, reason });
@@ -160,6 +205,8 @@ export function isSensitiveFile(fileName, sibs = EMPTY) {
     return /^\.env\.(example|sample|template|dist|schema|defaults)$/.test(l) ? null : tag('env_secret', 'Env');
   }
   if (KEY_EXTS.has(path.extname(l)) || KEY_NAMES.has(l)) return tag(KEY, 'Key/cert');
+  if (DUMP_EXTS.has(path.extname(l))) return tag(DUMP, 'Crash/heap dump');
+  if (l === 'cookies.sqlite') return tag(CFG, 'Cookie DB');
   if (SECRET_JSONS.has(l) || (l.includes('service-account') && l.endsWith('.json') && !/example|sample|template/.test(l))) {
     return tag(CFG, 'Secret JSON');
   }
@@ -256,6 +303,7 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
   const extraDb = new Set(), extraMedia = new Set(), filtFiles = new Map();
   const ignores = [], locks = [], archives = [], bigData = [], sens = [], pendingCfgs = [], permSamples = [];
   const counts = { totalDirs: 0, skippedSymlinks: 0, permissionErrors: 0, truncatedDirs: 0 };
+  let logSamples = 0;
 
   const permErr = (p, code) => {
     counts.permissionErrors++;
@@ -345,7 +393,14 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
         if (/\.(jsonl|parquet|csv)$/.test(ext) && sz >= 1048576) bigData.push(rel);
         const s = isSensitiveFile(name, kids);
         if (s && !(s.category === KEY && ext === '.pem' && isPublicCaPem(name, abs, sz))) addSens(rel, false, s.category, s.reason, sz);
-        else if (!s && l === 'config.json') pendingCfgs.push([rel, sz, abs]);
+        else if (!s) {
+          const cred = inspectCredFile(l, abs, sz);
+          if (cred) addSens(rel, false, cred.category, cred.reason, sz);
+          else if (ext === '.log' && sz > 0 && (!relDir || LOG_DIR_RE.test(relDir)) && logSamples < 128) {
+            logSamples++;
+            if (LOG_SEC_RE.test(readHead(abs))) addSens(rel, false, SLOG, 'Service log (possible plaintext credentials — add to .gitignore & L3 ignore)', sz);
+          } else if (l === 'config.json') pendingCfgs.push([rel, sz, abs]);
+        }
       }
     }
     return acc;
@@ -415,10 +470,12 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
         }
       }
 
-      const topDirs = [];
-      const filtered = [...cands.values()]
-        .sort((a, b) => (b.isDir - a.isDir) || a.p.length - b.p.length)
-        .filter((c) => !isNested(c.p, topDirs) && (!c.isDir || topDirs.push(c.p)));
+      const topDirs = [], filtered = [];
+      for (const c of [...cands.values()].sort((a, b) => (b.isDir - a.isDir) || a.p.length - b.p.length)) {
+        const par = topDirs.find((d) => under(c.p, d.p));
+        if (par) { if (c.highRisk) par.highRisk = true; }
+        else { filtered.push(c); if (c.isDir) topDirs.push(c); }
+      }
       const ig = checkIgnore(repoAbs, filtered.flatMap((c) => (c.isDir ? [c.p, `${c.p}/`] : [c.p])));
       let lsErr = ig.error;
       const tracked = [];
@@ -496,10 +553,15 @@ export function auditWorkspace(targetDir = '.', { top = 12, maxDepth = 6, ignore
   for (const { path: p, isDir, category: c, bytes: sz } of sens) {
     if (!isDir) filtFiles.set(p, sz);
     if (isDir) deny.add(`Read(${p}/**)`);
-    else if (!isDir && c === CFG) {
+    else if (c === CFG) {
       deny.add(`Read(${p})`);
       if (!isNested(p, activeSet)) spec.push(anchor(p));
-    } else if (!isDir && c === KEY) {
+    } else if (c === SLOG) {
+      deny.add(`Read(${p})`);
+    } else if (c === DUMP) {
+      const [, ext] = keyInfo(p);
+      if (DUMP_EXTS.has(ext)) { kRules.add(`*${ext}`); deny.add(`Read(**/*${ext})`); }
+    } else if (c === KEY) {
       const [base, ext] = keyInfo(p);
       if (KEY_EXTS.has(ext)) {
         kRules.add(`*${ext}`);
@@ -738,7 +800,7 @@ export function renderMarkdown({ overview: o, topBySize, topByFileCount, nestedW
     [`7. \`${o.primaryIgnoreFile || DEF_IG}\` Draft`, fence('gitignore', [rec.antigravityIgnoreDraft.trimEnd()])],
     ['8. `.gitignore` Patches', patches],
     ['9. Hard Security Wall Snippet (`permissions.deny`)', [
-      '> Manual only (never auto-edit `~/.gemini/config/config.json`).',
+      '> Manual only (never auto-edit `~/.gemini/config/config.json`; or configure Antigravity 2.0 Project Settings).',
       ...fence('json', [JSON.stringify(rec.permissionsDeny, null, 2)]),
     ]],
   ];

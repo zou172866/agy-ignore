@@ -12,9 +12,11 @@ import {
   applyGitignorePatches,
 } from '../bin/agy-ignore.mjs';
 import { auditWorkspace } from '../skills/agy-ignore/scripts/audit_workspace.mjs';
+import { DEFAULT_TARGETS } from '../skills/agy-ignore/scripts/sync_ignores.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(REPO_ROOT, 'bin', 'agy-ignore.mjs');
+const SYNC_SCRIPT = path.join(REPO_ROOT, 'skills', 'agy-ignore', 'scripts', 'sync_ignores.mjs');
 const BAT_PATH = path.join(REPO_ROOT, 'windows', 'agy-ignore.bat');
 
 function makeTempDir(prefix) {
@@ -228,6 +230,35 @@ test('agy-ignore verify subcommand and --verify flag validate written .antigravi
     assert.equal(v.ok, true);
     assert.deepEqual(v.readableTemplates, ['.env.example']);
     assert.deepEqual(v.trackedNonLockIgnored, []);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('sync_ignores.mjs supports opt-in --targets .cursorignore,.claudeignore --dry-run while keeping default targets unchanged', () => {
+  const ws = makeTempDir('agy-ignore-cli-targets-');
+  try {
+    writeFileDeep(ws, '.antigravityignore', 'node_modules/\ndist/\n');
+
+    // Default targets must remain backwards-compatible
+    assert.deepEqual([...DEFAULT_TARGETS], ['.geminiignore', '.aiexclude']);
+    assert.deepEqual(parseCliArgs([]).targets, ['.geminiignore', '.aiexclude']);
+
+    // Opt-in Cursor & Claude Code dry-run sync works without touching disk
+    const res = spawnSync(
+      process.execPath,
+      [SYNC_SCRIPT, ws, '--targets', '.cursorignore,.claudeignore', '--dry-run', '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.dryRun, true);
+    assert.deepEqual(parsed.results.map((r) => [r.target, r.action]), [
+      ['.cursorignore', 'would_create'],
+      ['.claudeignore', 'would_create'],
+    ]);
+    assert.equal(fs.existsSync(path.join(ws, '.cursorignore')), false);
+    assert.equal(fs.existsSync(path.join(ws, '.claudeignore')), false);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }

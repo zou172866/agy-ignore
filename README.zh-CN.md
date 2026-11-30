@@ -28,9 +28,9 @@
 
 | 防护层 | 机制 | 是否具备硬安全拦截 | 核心目标 |
 | --- | --- | --- | --- |
-| **第一层：硬安全墙** | `permissions.deny` + Strict Mode（`~/.gemini/config/config.json` 或 Antigravity Settings） | **是** | 从工具权限层禁止 AI 读取 `.env*`、`*.pem`、`*.key`、`secrets/`、浏览器配置目录与本地 `config.json` |
+| **第一层：硬安全墙** | **Antigravity 2.0 项目级 Settings**（左侧 Settings 优先覆盖全局、免手改 JSON：独立配置 `Non-Workspace File Access: deny`、`Project Permission Grants` 拦 `.env*`/`*.key`/`secrets/`、`Sandbox Mode` 与 `Auto-Execution Policy`）或 `permissions.deny` + Strict Mode（`~/.gemini/config/config.json`） | **是** | 从工具权限层禁止 AI 读取 `.env*`、`*.pem`、`*.key`、`secrets/`、崩溃转储、本地 CLI 凭据、浏览器配置目录与本地 `config.json` |
 | **第二层：仓库基线** | `.gitignore`（根仓库 + 2 级以内子 Git 仓库） | 防止误提交 | 巡检未忽略或已被 Git 追踪的敏感文件、浏览器 Profile、依赖目录与重型导出物 |
-| **第三层：AI 上下文降噪** | `.antigravityignore`（可选同步至 `.geminiignore` / `.aiexclude`） | **否**（软过滤） | 削减锁文件、缓存、归档包与中间切片带来的 Token 消耗和检索噪音 |
+| **第三层：AI 上下文降噪** | `.antigravityignore`（可选同步至 `.geminiignore` / `.aiexclude` / `.cursorignore` / `.claudeignore`） | **否**（软过滤） | 削减锁文件、缓存、归档包与中间切片带来的 Token 消耗和检索噪音 |
 
 详细三层边界、`.aiexclude` 取反规则兼容性与防误杀反模式见 [skills/agy-ignore/references/guardrails.md](./skills/agy-ignore/references/guardrails.md)。
 
@@ -49,22 +49,24 @@ node skills/agy-ignore/scripts/audit_workspace.mjs /path/to/workspace --verify
 ```
 
 `audit_workspace.mjs` 在安全遍历（不跟随目录软链接、跳过 `.git/` 内部对象、优雅跳过权限受限目录）后输出：
-- **工作区总览**：总文件数、总体积（MB）、识别的技术栈、现有 ignore 文件清单（`.gitignore` / `.antigravityignore` / `.geminiignore` / `.aiexclude` / `.cursorignore`）。
+- **工作区总览**：总文件数、总体积（MB）、识别的技术栈、现有 ignore 文件清单（`.gitignore` / `.antigravityignore` / `.dshignore` / `.geminiignore` / `.aiexclude` / `.cursorignore` / `.claudeignore`）。
 - **体积 Top N & 文件数 Top N 目录榜（1～2 级聚合）**：自动标注噪音类型（`browser_profile`、`dependencies`、`build_cache`、`archives_releases`、`corpus_or_intermediate`、`model_media_assets`、`git_worktree`、`lockfiles`），实证识别嵌套 Git worktree 副本并安全归入 `# ` 可选开关（绝不误伤被体检的根 worktree 与子模块），同时保护含活跃代码的混合目录（如 `data/`、ORM `models/`、前端 `state/`）。
-- **敏感文件、权重与配置扫描**：检测 `.env` / `.env.*`（自动放行 `.env.example` / `.env.sample` / `.env.template`）、`*.pem`（自动放行仅含 `BEGIN CERTIFICATE` 的公开 CA 证书，仍严拦私钥与混合包）、`*.key`、`*.dpapi`（按实检动态追加）、`secrets/`、浏览器 profile、`.remotion/` 缓存、SQLite WAL/SHM 伴生文件、AI 模型权重目录（`pretrained_models/`、`*_weights*` 及 `*.ckpt`/`*.pth`/`*.onnx`/`*.safetensors`/`*.gguf`）与本地 `config.json`（自动跳过零密钥键的深度学习超参配置，避免污染 `permissions.deny`）。
+- **敏感文件、凭据源、权重与配置扫描**：检测 `.env` / `.env.*`（自动放行 `.env.example` / `.env.sample` / `.env.template`）、`*.pem`（自动放行仅含 `BEGIN CERTIFICATE` 的公开 CA 证书，仍严拦私钥与混合包）、`*.key`、`*.dpapi`（按实检动态追加）、崩溃转储与堆快照（`*.dmp`/`*.mdmp`/`*.hprof`/`*.heapsnapshot`）、误拷入工作区的 CLI 凭据文件（含真实秘钥键的 `auth.json`/`.codex/auth.json`/`oauth_credentials.json`/`.npmrc`/`.netrc`/`cookie*.txt`，以及 `cookies.sqlite`/`.claude/settings.local.json`；空模板、仅含 registry 的 `.npmrc` 与 `.claude/rules/`、`.agents/`、`.gemini/rules/` 等规则目录零误报）、头部命中 `Authorization: Bearer`/`Cookie:`/`api_key=` 的根目录或 `logs/` 敏感服务日志、`secrets/`、浏览器 profile、`.remotion/` 缓存、SQLite WAL/SHM 伴生文件、AI 模型权重目录（`pretrained_models/`、`*_weights*` 及 `*.ckpt`/`*.pth`/`*.onnx`/`*.safetensors`/`*.gguf`）与本地 `config.json`（自动跳过零密钥键的深度学习超参配置，避免污染 `permissions.deny`）。
 - **多仓库 `.gitignore` 漏配与预防加固巡检（深度 <= 2）**：对每个 Git 仓库调用 `git check-ignore --no-index` 与 `git ls-files`，明确区分**真实漏配（立即修复）**与**预防性加固（0 漏配时的可选 `.env.*`/`*.pem`/`*.key` 建议）**。
 - **通俗汇报与 `--verify` 隔离验真**：输出 5 段 `.antigravityignore` 草稿、隔离实测真实过滤率与模板/追踪源码零误伤校验，以及面向普通用户的分级推荐（先定心丸、不甩术语菜单）。
 
-### 2. 可选多端同步（Gemini CLI / Gemini Code Assist）
+### 2. 可选多端同步（Gemini CLI / Gemini Code Assist / Cursor / Claude Code）
 
-仅在需要同时维护 `.geminiignore` 或 `.aiexclude` 时运行：
+仅在需要同时维护多端忽略文件时运行（默认 `--sync` 仍仅同步 `.geminiignore,.aiexclude`，零破坏性变更）：
 
 ```bash
 node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude --dry-run
 node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude --backup
+# 按需同步到 Cursor / Claude Code：
+node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude,.cursorignore,.claudeignore --backup
 ```
 
-脚本会自动注入同步来源注释头，且在未显式指定 `--backup` 或 `--force` 时绝不静默覆盖内容不同的既有文件。
+脚本会自动注入同步来源注释头，且在未显式指定 `--backup` 或 `--force` 时绝不静默覆盖内容不同的既有文件。跨端语义提示：`.geminiignore` 在 Gemini CLI 中与 `.gitignore` 叠加生效（追加忽略而不覆盖 `.gitignore`）；部分 `.aiexclude` 解析器对 `!` 取反规则（如 `!.env.example`）存在兼容性限制，同步后请核对。
 
 ---
 

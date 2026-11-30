@@ -520,15 +520,16 @@ test('skills/agy-ignore/ meets slimming budgets (4-file layout, concise SKILL.md
   assert.deepEqual(fs.readdirSync(refsDir).sort(), ['guardrails.md']);
   assert.equal(fs.existsSync(path.join(refsDir, 'three-layer-defense.md')), false);
   assert.equal(fs.existsSync(path.join(refsDir, 'stack-patterns.md')), false);
+  // Note: guardrails.md includes Antigravity 2.0 Project Settings & cross-tool ignore semantics.
   const guardrails = measure('references/guardrails.md');
   assert.ok(guardrails.lines <= 65, `guardrails.md should be <= 65 lines, got ${guardrails.lines}`);
-  assert.ok(guardrails.bytes <= 2700, `guardrails.md should be <= 2700 bytes, got ${guardrails.bytes}`);
+  assert.ok(guardrails.bytes <= 3584, `guardrails.md should be <= 3584 bytes, got ${guardrails.bytes}`);
 
   // 3. Script slimming budgets (readable, non-minified ESM)
-  // Note: v1.2.x adds isolated --verify, preventive .gitignore hardening, AI weights, runtime state & nested worktree detection.
+  // Note: v1.2.x adds isolated --verify, preventive .gitignore hardening, AI weights, runtime state, nested worktrees & non-standard credential/dump/log detection.
   const auditScript = measure('scripts/audit_workspace.mjs');
-  assert.ok(auditScript.lines <= 785, `audit_workspace.mjs should be <= 785 lines, got ${auditScript.lines}`);
-  assert.ok(auditScript.bytes <= 40960, `audit_workspace.mjs should be <= 40960 bytes, got ${auditScript.bytes}`);
+  assert.ok(auditScript.lines <= 835, `audit_workspace.mjs should be <= 835 lines, got ${auditScript.lines}`);
+  assert.ok(auditScript.bytes <= 45056, `audit_workspace.mjs should be <= 45056 bytes, got ${auditScript.bytes}`);
 
   const syncScript = measure('scripts/sync_ignores.mjs');
   assert.ok(syncScript.lines <= 155, `sync_ignores.mjs should be <= 155 lines, got ${syncScript.lines}`);
@@ -1110,5 +1111,121 @@ test('v1.2.3 detects nested git worktrees cleanly while protecting audited root 
     assert.equal(classifyDirectory('agent-1', { hasGit: true, hasProjectMarker: true, isGitWorktree: false }), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('detects crash dumps, content-verified CLI credentials, sensitive service logs, and .claudeignore without false positives on AI rule dirs or safe templates', () => {
+  const ws = makeTempDir('agy-ignore-creds-');
+  try {
+    runGit(ws, ['init']);
+    writeFileDeep(ws, '.gitignore', 'node_modules/\n');
+    writeFileDeep(ws, '.claudeignore', 'dist/\n*.log\n');
+    writeFileDeep(ws, 'sub-app/.claudeignore', 'coverage/\n');
+    writeFileDeep(ws, 'package.json', '{"name":"cred-audit-demo"}\n');
+
+    // Crash dumps & heap snapshots (must be flagged as high-risk sensitive artifacts)
+    writeFileDeep(ws, 'crash.dmp', Buffer.alloc(2048, 0x4d));
+    writeFileDeep(ws, 'dumps/heap.heapsnapshot', '{"snapshot":{}}\n');
+
+    // Real CLI credential files (must be flagged)
+    writeFileDeep(ws, '.npmrc', 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=npm_live_secret_12345\n');
+    writeFileDeep(ws, '.codex/auth.json', JSON.stringify({ OPENAI_API_KEY: 'sk-proj-real-secret-999' }));
+    writeFileDeep(ws, 'oauth_credentials.json', JSON.stringify({ tokens: { refresh_token: '1//0gRealRefreshToken' } }));
+    writeFileDeep(ws, '.netrc', 'machine api.example.com login bot password super_secret_pw\n');
+    writeFileDeep(ws, 'cookies.txt', '# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tsession_id\tabcdef123456\n');
+    writeFileDeep(ws, 'cookies.sqlite', Buffer.alloc(1024, 0x53));
+    writeFileDeep(ws, '.claude/settings.local.json', JSON.stringify({ env: { ANTHROPIC_API_KEY: 'sk-ant-local' } }));
+
+    // Safe / zero-secret files & legitimate AI rule dirs (MUST NOT be flagged)
+    writeFileDeep(ws, '.claude/rules/style.md', '# Code style rules\n');
+    writeFileDeep(ws, '.agents/skills/demo/SKILL.md', '---\nname: demo\n---\n');
+    writeFileDeep(ws, '.gemini/rules/guard.md', '# Gemini rules\n');
+    writeFileDeep(ws, 'safe-npm/.npmrc', 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n');
+    writeFileDeep(ws, 'safe-empty/auth.json', JSON.stringify({ token: '', provider: 'oauth' }));
+    writeFileDeep(ws, 'safe-placeholder/auth.json', JSON.stringify({ api_key: 'your_api_key_here' }));
+    writeFileDeep(ws, 'cookies.example.txt', '# example cookie file\n');
+
+    // Service logs: credential-bearing logs flagged, clean/redacted logs skipped
+    writeFileDeep(ws, 'server.log', '2026-11-30 GET /v1?api_key=AIzaSyRealKey12345 200\n' + 'info ok\n'.repeat(200));
+    writeFileDeep(ws, 'logs/api.log', '2026-11-30 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.real.sig\nCookie: sid=live_cookie_val\n');
+    writeFileDeep(ws, 'logs/clean.log', '2026-11-30 INFO server started on :3000\nAuthorization: Bearer [REDACTED]\n');
+
+    const report = auditWorkspace(ws, { top: 20, maxDepth: 6 });
+    const sensByPath = new Map(report.sensitiveItems.map((s) => [s.path, s]));
+
+    // 1. Existing .claudeignore discovered in overview
+    assert.ok(
+      report.overview.existingIgnoreFiles.some((f) => f.path === '.claudeignore' && f.scope === 'root' && f.activeRules === 2),
+      'should detect root .claudeignore'
+    );
+    assert.ok(
+      report.overview.existingIgnoreFiles.some((f) => f.path === 'sub-app/.claudeignore' && f.scope === 'nested' && f.activeRules === 1),
+      'should detect nested .claudeignore'
+    );
+
+    // 2. Crash dumps & heap snapshots detected in sensitiveItems, draft, permissions.deny, and gitLeaks
+    assert.equal(sensByPath.get('crash.dmp')?.category, 'crash_dump');
+    assert.equal(sensByPath.get('dumps/heap.heapsnapshot')?.category, 'crash_dump');
+    const draftLines = report.recommendations.antigravityIgnoreDraft.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    assert.ok(draftLines.includes('*.dmp'));
+    assert.ok(draftLines.includes('*.heapsnapshot'));
+    const deny = report.recommendations.permissionsDeny.permissions.deny;
+    assert.ok(deny.includes('Read(**/*.dmp)'));
+    assert.ok(deny.includes('Read(**/*.heapsnapshot)'));
+    assert.ok(report.gitLeaks.some((l) => l.path === 'crash.dmp' && l.severity === 'high'));
+
+    // 3. Real CLI credential files detected in sensitiveItems & permissions.deny
+    for (const credPath of [
+      '.npmrc',
+      '.codex/auth.json',
+      'oauth_credentials.json',
+      '.netrc',
+      'cookies.txt',
+      'cookies.sqlite',
+      '.claude/settings.local.json',
+    ]) {
+      assert.ok(sensByPath.has(credPath), `${credPath} should be flagged as sensitive`);
+      assert.ok(deny.includes(`Read(${credPath})`), `permissions.deny should include Read(${credPath})`);
+    }
+
+    // 4. Sensitive service logs flagged & logs/ git leak escalated to high severity
+    assert.equal(sensByPath.get('server.log')?.category, 'sensitive_log');
+    assert.equal(sensByPath.get('logs/api.log')?.category, 'sensitive_log');
+    assert.ok(deny.includes('Read(server.log)'));
+    assert.ok(deny.includes('Read(logs/api.log)'));
+    assert.ok(report.gitLeaks.some((l) => l.path === 'server.log' && l.severity === 'high'));
+    assert.ok(report.gitLeaks.some((l) => l.path === 'logs' && l.severity === 'high'));
+
+    // 5. Zero false positives on AI rule dirs, registry-only .npmrc, empty/placeholder auth.json, and clean logs
+    for (const safePath of [
+      '.claude',
+      '.claude/rules',
+      '.claude/rules/style.md',
+      '.agents',
+      '.agents/skills',
+      '.agents/skills/demo/SKILL.md',
+      '.gemini',
+      '.gemini/rules',
+      '.gemini/rules/guard.md',
+      'safe-npm/.npmrc',
+      'safe-empty/auth.json',
+      'safe-placeholder/auth.json',
+      'cookies.example.txt',
+      'logs/clean.log',
+    ]) {
+      assert.equal(sensByPath.has(safePath), false, `${safePath} must NOT be falsely flagged as sensitive`);
+      assert.equal(deny.includes(`Read(${safePath})`), false, `permissions.deny must NOT include ${safePath}`);
+      assert.equal(deny.includes(`Read(${safePath}/**)`), false, `permissions.deny must NOT block dir ${safePath}`);
+    }
+
+    // 6. Guardrails doc covers Antigravity 2.0 Project Settings & cross-tool ignore semantics
+    const guardrailsText = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'agy-ignore', 'references', 'guardrails.md'), 'utf8');
+    assert.match(guardrailsText, /Antigravity 2\.0/);
+    assert.match(guardrailsText, /Non-Workspace File Access: deny/);
+    assert.match(guardrailsText, /Project Permission Grants/);
+    assert.match(guardrailsText, /\.claudeignore/);
+    assert.match(guardrailsText, /\.geminiignore/);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });

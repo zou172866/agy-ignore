@@ -6,20 +6,21 @@ Ignore files are **soft context filters**, never a security boundary.
 
 | Layer | Mechanism | Security? | Scope & Goal |
 |---|---|---|---|
-| **L1: Hard Wall** | Antigravity: `permissions.deny` + Strict Mode; DSH: sandbox/presets + `agy-dart` guard | **Yes** | Blocks `.env*`, keys, `secrets/`, profiles, local `config.json` |
+| **L1: Hard Wall** | Antigravity 2.0 Project Settings (overrides global) or `permissions.deny` + Strict Mode; DSH: sandbox/presets + `agy-dart` guard | **Yes** | Blocks `.env*`, keys, `secrets/`, dumps, CLI creds, profiles, local `config.json` |
 | **L2: Repo Baseline** | `.gitignore` (root + nested) | Commit guard | Blocks staging secrets, profiles, deps, weights, exports |
-| **L3: Context Filter** | `.antigravityignore` / `.dshignore` (sync: `.geminiignore`, `.aiexclude`) | **No** | Cuts caches, lockfiles, weights, archives, state, corpora |
+| **L3: Context Filter** | `.antigravityignore` / `.dshignore` (opt-in sync: `.geminiignore`, `.aiexclude`, `.cursorignore`, `.claudeignore`) | **No** | Cuts caches, lockfiles, weights, archives, state, corpora |
 
 ## 2. Caveats
 
-- **L1 & Strict Mode:** Never auto-edit `~/.gemini/config/config.json`. Shell/direct reads bypass L3—pair L1 + **Strict Mode**; keep `.env.example` readable.
+- **L1 & Project Settings:** Never auto-edit `~/.gemini/config/config.json`. In **Antigravity 2.0**, per-project Settings (left sidebar) override global config without editing JSON: set `Non-Workspace File Access: deny`, `Project Permission Grants` (deny `.env*` / `*.key` / `secrets/`), `Sandbox Mode`, and `Auto-Execution Policy`. Shell/direct reads bypass L3—pair L1 + **Strict Mode**; keep `.env.example` readable.
 - **DSH:** `glob`/`grep` use `--no-ignore --hidden`; `.dshignore` serves `dsh-plugin-ignore`/`agy-dart`, never replaces `.gitignore`/L1.
 - **Nested repos:** Root `.gitignore` skips nested `sub-repo/.git`; patch separately.
 - **Nested worktrees:** Subdir `.git` → `.../worktrees/...` (never root) goes to `# ` toggles; run `git worktree list` & merge before ignoring or `git worktree remove`.
 - **Tracked files:** `.gitignore` won't untrack—confirm `git rm --cached`; rotate pushed secrets.
 - **Leaks vs hardening:** Unignored/tracked → **fix now**; missing secret rules (0 leaks) → **quick win**.
-- **False positives:** Public CA `.pem` (no `PRIVATE KEY`) & zero-secret ML `config.json` skip `permissions.deny`.
-- **`.aiexclude` negation:** Some parsers restrict `!pattern` (`!.env.example`)—check synced file.
+- **False positives:** Public CA `.pem` (no `PRIVATE KEY`), zero-secret ML `config.json`, empty/placeholder `auth.json`/`.npmrc`, and AI rule dirs (`.claude/rules/`, `.agents/`, `.gemini/rules/`) skip `permissions.deny`.
+- **Cross-tool sync:** Opt in to Cursor / Claude Code via `sync_ignores.mjs --targets .geminiignore,.aiexclude,.cursorignore,.claudeignore --backup` (default `--sync` stays `.geminiignore,.aiexclude`).
+- **`.geminiignore` & `.aiexclude`:** In Gemini CLI, `.geminiignore` stacks on top of `.gitignore` (adds exclusions without overriding `.gitignore`); some `.aiexclude` parsers restrict `!pattern` (`!.env.example`)—check synced files.
 
 ## 3. Anti-Patterns (Never Emit)
 

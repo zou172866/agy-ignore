@@ -28,9 +28,9 @@ Copy-pasting a generic `.antigravityignore` template breaks in both directions:
 
 | Layer | Mechanism | Enforces Security? | Purpose |
 | --- | --- | --- | --- |
-| **Layer 1: Hard Security Wall** | `permissions.deny` + Strict Mode (`~/.gemini/config/config.json` or Antigravity Settings) | **Yes** | Blocks AI tools from reading `.env*`, `*.pem`, `*.key`, `secrets/`, browser profiles, and local `config.json` |
+| **Layer 1: Hard Security Wall** | **Antigravity 2.0 Project-Level Settings** (left sidebar Settings override global config with no JSON edits: `Non-Workspace File Access: deny`, `Project Permission Grants` for `.env*`/`*.key`/`secrets/`, `Sandbox Mode`, `Auto-Execution Policy`) or `permissions.deny` + Strict Mode (`~/.gemini/config/config.json`) | **Yes** | Blocks AI tools from reading `.env*`, `*.pem`, `*.key`, `secrets/`, crash dumps, local CLI credentials, browser profiles, and local `config.json` |
 | **Layer 2: Repo Baseline** | `.gitignore` (root + each nested Git repo) | Prevents commits | Catches unignored or already-tracked secrets, profiles, dependencies, and heavy exports |
-| **Layer 3: AI Context Filter** | `.antigravityignore` (optionally synced to `.geminiignore` / `.aiexclude`) | **No** (soft filter) | Eliminates token bloat and search pollution from caches, lockfiles, archives, and intermediate corpora |
+| **Layer 3: AI Context Filter** | `.antigravityignore` (optionally synced to `.geminiignore` / `.aiexclude` / `.cursorignore` / `.claudeignore`) | **No** (soft filter) | Eliminates token bloat and search pollution from caches, lockfiles, archives, and intermediate corpora |
 
 See [skills/agy-ignore/references/guardrails.md](./skills/agy-ignore/references/guardrails.md) for boundary caveats, `.aiexclude` negation portability, and anti-patterns.
 
@@ -49,22 +49,24 @@ node skills/agy-ignore/scripts/audit_workspace.mjs /path/to/workspace --verify
 ```
 
 What `audit_workspace.mjs` inspects (without following directory symlinks or scanning `.git/` internals):
-- **Workspace overview:** total files, total MB, detected tech stacks, and existing ignore files (`.gitignore`, `.antigravityignore`, `.geminiignore`, `.aiexclude`, `.cursorignore`).
+- **Workspace overview:** total files, total MB, detected tech stacks, and existing ignore files (`.gitignore`, `.antigravityignore`, `.dshignore`, `.geminiignore`, `.aiexclude`, `.cursorignore`, `.claudeignore`).
 - **Top bloat directories (depth 1 & 2):** ranked by both size and file count with automatic noise categories (`browser_profile`, `dependencies`, `build_cache`, `archives_releases`, `corpus_or_intermediate`, `model_media_assets`, `git_worktree`, `lockfiles`), protecting mixed dirs (`data/`, ORM `models/`, frontend `state/`) and empirically isolating nested Git worktree copies into `# ` toggles while never misclassifying an audited root worktree.
-- **Sensitive files, weights & profiles:** `.env` / `.env.*` (excluding `.env.example`/`.env.sample`/`.env.template`), `*.pem` (auto-triages public-only CA certs while strictly flagging private keys and mixed cert+key bundles), `*.key`, `*.dpapi` (dynamic), `secrets/`, browser profiles, `.remotion/` cache, SQLite WAL/SHM companions (`*.sqlite*-wal`/`-shm`), AI weight dirs & binaries (`pretrained_models/`, `*_weights*`, `*.ckpt`/`*.pth`/`*.onnx`/`*.safetensors`/`*.gguf`), and local `config.json` (auto-skips zero-secret ML hyperparameter configs so `permissions.deny` stays noise-free).
+- **Sensitive files, credential sources, weights & profiles:** `.env` / `.env.*` (excluding `.env.example`/`.env.sample`/`.env.template`), `*.pem` (auto-triages public-only CA certs while strictly flagging private keys and mixed cert+key bundles), `*.key`, `*.dpapi` (dynamic), crash dumps & heap snapshots (`*.dmp`/`*.mdmp`/`*.hprof`/`*.heapsnapshot`), accidentally copied CLI credential files (`auth.json`/`.codex/auth.json`/`oauth_credentials.json`/`.npmrc`/`.netrc`/`cookie*.txt` verified by non-placeholder secret heuristics, plus `cookies.sqlite`/`.claude/settings.local.json`, with zero false positives on registry-only `.npmrc`, empty templates, or `.claude/rules/`/`.agents/`/`.gemini/rules/`), header-sampled service logs (`*.log` at root or under `logs/` containing `Authorization: Bearer`/`Cookie:`/`api_key=`), `secrets/`, browser profiles, `.remotion/` cache, SQLite WAL/SHM companions (`*.sqlite*-wal`/`-shm`), AI weight dirs & binaries (`pretrained_models/`, `*_weights*`, `*.ckpt`/`*.pth`/`*.onnx`/`*.safetensors`/`*.gguf`), and local `config.json` (auto-skips zero-secret ML hyperparameter configs so `permissions.deny` stays noise-free).
 - **Multi-repo `.gitignore` leak & hardening audit (depth <= 2):** runs `git check-ignore --no-index` and `git ls-files` per repo to separate **Active Leaks** (fix now) from **Preventive Hardening** (optional `.env.*` / `*.pem` / `*.key` hygiene when 0 files currently leak).
 - **Actionable outputs & isolated `--verify`:** deduplicated savings estimate, 5-section `.antigravityignore` draft, real-file `--verify` check (verifying exact filtered files/MB, `.env.example` readability, and 0 accidentally ignored Git-tracked code files), and plain-language prioritized recommendations.
 
 ### 2. Optional Multi-Tool Sync
 
-When you also use **Gemini CLI** (`.geminiignore`) or **Gemini Code Assist** (`.aiexclude`):
+When you also use **Gemini CLI** (`.geminiignore`), **Gemini Code Assist** (`.aiexclude`), **Cursor** (`.cursorignore`), or **Claude Code** (`.claudeignore`) — default `--sync` stays `.geminiignore,.aiexclude` for full backwards compatibility:
 
 ```bash
 node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude --dry-run
 node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude --backup
+# Opt-in sync including Cursor & Claude Code:
+node skills/agy-ignore/scripts/sync_ignores.mjs /path/to/workspace --targets .geminiignore,.aiexclude,.cursorignore,.claudeignore --backup
 ```
 
-`sync_ignores.mjs` adds a generated-from header and refuses to overwrite differing existing files unless `--backup` or `--force` is passed.
+`sync_ignores.mjs` adds a generated-from header and refuses to overwrite differing existing files unless `--backup` or `--force` is passed. Cross-tool semantics: in Gemini CLI, `.geminiignore` stacks on top of `.gitignore` (adds exclusions without overriding `.gitignore`); some `.aiexclude` parsers restrict `!` negation rules (`!.env.example`), so review synced files.
 
 ---
 
